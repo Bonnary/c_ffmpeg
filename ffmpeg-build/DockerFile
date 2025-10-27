@@ -1,0 +1,113 @@
+# syntax=docker/dockerfile:1
+
+# Multi-stage build that produces FFmpeg shared libraries for Linux, Windows, and Android.
+ARG BASE_IMAGE=ubuntu:24.04
+
+FROM ${BASE_IMAGE} AS ffmpeg-deps
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ANDROID_NDK_VERSION=r26d
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+    autoconf \
+    automake \
+    binutils-mingw-w64-x86-64 \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    g++ \
+    g++-mingw-w64-x86-64 \
+    gcc \
+    gcc-mingw-w64-x86-64 \
+    git \
+    libtool \
+    meson \
+    nasm \
+    ninja-build \
+    pkg-config \
+    python3 \
+    unzip \
+    yasm \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" \
+    -o /tmp/android-ndk.zip \
+    && unzip -q /tmp/android-ndk.zip -d /opt \
+    && mv /opt/android-ndk-${ANDROID_NDK_VERSION} /opt/android-ndk \
+    && rm /tmp/android-ndk.zip
+ENV ANDROID_NDK_ROOT=/opt/android-ndk
+ENV ANDROID_NDK_HOME=/opt/android-ndk
+ENV PATH="${PATH}:/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+FROM ffmpeg-deps AS ffmpeg-source
+ARG FFMPEG_REPO=https://github.com/FFmpeg/FFmpeg.git
+ARG FFMPEG_REF=master
+RUN git clone --filter=blob:none --depth 1 --branch ${FFMPEG_REF} ${FFMPEG_REPO} /src/ffmpeg
+WORKDIR /src/ffmpeg
+
+FROM ffmpeg-deps AS linux-builder
+ARG LINUX_PREFIX=/opt/ffmpeg/linux-x86_64
+COPY --from=ffmpeg-source /src/ffmpeg /work/ffmpeg
+WORKDIR /work/ffmpeg
+RUN ./configure \
+    --prefix=${LINUX_PREFIX} \
+    --disable-programs \
+    --disable-doc \
+    --enable-shared \
+    --enable-pic \
+    && make -j"$(nproc)" \
+    && make install
+
+FROM ffmpeg-deps AS windows-builder
+ARG WINDOWS_PREFIX=/opt/ffmpeg/windows-x86_64
+ENV PKG_CONFIG_LIBDIR=/usr/x86_64-w64-mingw32/lib/pkgconfig:/usr/x86_64-w64-mingw32/share/pkgconfig
+COPY --from=ffmpeg-source /src/ffmpeg /work/ffmpeg
+WORKDIR /work/ffmpeg
+RUN ./configure \
+    --prefix=${WINDOWS_PREFIX} \
+    --target-os=mingw32 \
+    --arch=x86_64 \
+    --enable-cross-compile \
+    --cross-prefix=x86_64-w64-mingw32- \
+    --pkg-config=pkg-config \
+    --disable-programs \
+    --disable-doc \
+    --enable-shared \
+    --enable-pic \
+    && make -j"$(nproc)" \
+    && make install
+
+FROM ffmpeg-deps AS android-builder
+ARG ANDROID_PREFIX=/opt/ffmpeg/android-arm64
+ARG ANDROID_API_LEVEL=24
+ENV PKG_CONFIG_LIBDIR=
+COPY --from=ffmpeg-source /src/ffmpeg /work/ffmpeg
+WORKDIR /work/ffmpeg
+RUN ./configure \
+    --prefix=${ANDROID_PREFIX} \
+    --target-os=android \
+    --arch=aarch64 \
+    --cpu=armv8-a \
+    --enable-cross-compile \
+    --cross-prefix=aarch64-linux-android- \
+    --cc=aarch64-linux-android${ANDROID_API_LEVEL}-clang \
+    --cxx=aarch64-linux-android${ANDROID_API_LEVEL}-clang++ \
+    --ar=llvm-ar \
+    --nm=llvm-nm \
+    --ranlib=llvm-ranlib \
+    --strip=llvm-strip \
+    --pkg-config=false \
+    --disable-programs \
+    --disable-doc \
+    --enable-shared \
+    --enable-pic \
+    --extra-cflags="-fPIC" \
+    && make -j"$(nproc)" \
+    && make install
+
+FROM alpine:3.20 AS ffmpeg-libs
+WORKDIR /artifacts
+COPY --from=linux-builder /opt/ffmpeg/linux-x86_64 ./linux-x86_64
+COPY --from=windows-builder /opt/ffmpeg/windows-x86_64 ./windows-x86_64
+COPY --from=android-builder /opt/ffmpeg/android-arm64 ./android-arm64
+CMD ["/bin/sh"]
